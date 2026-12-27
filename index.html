@@ -1,13 +1,386 @@
 <!DOCTYPE html>
 <html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Unquiet Lands</title>
-<style>
-body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; background: #0b1018; color: #e8dfc8; font: 20px/1.5 Georgia, serif; text-align: center; padding: 24px; box-sizing: border-box; }
-h1 { color: #e0b355; font-weight: normal; }
-</style>
-</head>
-<body><main><h1>Unquiet Lands</h1><p>You will soon be able to play the game here, in your browser.</p></main></body>
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, height=device-height, initial-scale=1">
+    <title>Unquiet Lands</title>
+    <link rel="icon" type="image/png" href="TemplateData/icon.png">
+    <style>
+      html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; overscroll-behavior: none; background: #0a0c12; }
+      /* The game takes the whole window, whatever its size; Unity draws in as many points as the canvas has. */
+      #game { position: fixed; inset: 0; width: 100% !important; height: 100% !important; display: block; outline: none; background: #0a0c12; }
+      #loading { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 26px; pointer-events: none;
+        font: 15px/1.4 Georgia, "Times New Roman", serif; color: #b9a879; }
+      #loading b { font-size: clamp(30px, 6vw, 64px); font-weight: normal; letter-spacing: .22em; margin-right: -.22em; color: #e8c874; }
+      #track { width: min(420px, 60vw); height: 8px; border: 1px solid #8a6d32; background: #11151f; }
+      #bar { width: 0; height: 100%; background: linear-gradient(#f3d98b, #b98a35); transition: width .2s; }
+      #said { position: fixed; left: 0; right: 0; top: 0; font: 14px/1.4 sans-serif; }
+      #said div { padding: 10px 14px; background: #8a1f1f; color: #fff; }
+      #said div.warning { background: #7a5c12; }
+      #stop { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; background: rgba(8,10,16,.93); z-index: 9; font: 17px/1.55 Georgia, "Times New Roman", serif; color: #d9d2bd; text-align: center; }
+      #stop > div { max-width: 560px; margin: 24px; padding: 30px 34px; border: 1px solid #8a6d32; background: #121826; }
+      #stop h1 { margin: 0 0 12px; font-size: 26px; font-weight: normal; color: #e8c874; }
+      #stop p { margin: 0 0 20px; }
+      #stop button { font: inherit; color: #e8c874; background: #1b2438; border: 1px solid #8a6d32; padding: 8px 22px; margin: 0 6px; cursor: pointer; }
+    </style>
+  </head>
+  <body>
+    <canvas id="game" tabindex="0"></canvas>
+    <div id="loading"><b>UNQUIET LANDS</b><div id="track"><div id="bar"></div></div><span id="part">Loading</span></div>
+    <div id="said"></div>
+    <div id="stop"><div><h1></h1><p></p><span></span></div></div>
+    <script>
+      const canvas = document.getElementById("game"), loading = document.getElementById("loading"), bar = document.getElementById("bar"), part = document.getElementById("part");
+
+      // Messages of the engine: a warning goes by itself, an error stays.
+      function say(text, type) {
+        if (type === "error" && /memory|OOM/i.test(text)) return full();
+        const line = document.createElement("div");
+        line.textContent = text;
+        line.className = type === "error" ? "" : "warning";
+        document.getElementById("said").appendChild(line);
+        if (type !== "error") setTimeout(() => line.remove(), 6000);
+      }
+
+      // Something is in the way of playing: said in plain words, with what the player can do.
+      const box = document.getElementById("stop");
+      function stop(title, text, buttons) {
+        const row = box.querySelector("span");
+        box.querySelector("h1").textContent = title;
+        box.querySelector("p").textContent = text;
+        row.replaceChildren(...buttons.map(([label, act]) => { const b = document.createElement("button"); b.textContent = label; b.onclick = () => { box.style.display = "none"; act(); }; return b; }));
+        box.style.display = "flex";
+      }
+      const again = ["Load again", () => { crownlands.busy(false); location.reload(); }];
+      const full = () => stop("The memory is full", "The browser has no memory left for the game. Close other tabs and programs, then load the page again. A mission goes on from the last save.", [again]);
+
+      // Can this device show the game? Answers when the player may go on.
+      function look() {
+        return new Promise(go => {
+          const gl = document.createElement("canvas").getContext("webgl2"), info = gl && gl.getExtension("WEBGL_debug_renderer_info"), card = info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : "";
+          const lose = gl && gl.getExtension("WEBGL_lose_context");
+          if (lose) lose.loseContext();
+          if (!gl) stop("Your browser cannot show the game", "It needs 3D graphics (WebGL 2). Use a current Chrome, Edge or Firefox, and check that graphics acceleration is on in its settings, under System.", [again]);
+          else if (matchMedia("(pointer: coarse)").matches && !matchMedia("(any-pointer: fine)").matches) stop("Unquiet Lands needs a mouse and a keyboard", "It is made for a computer. On a phone or tablet it can hardly be played.", [["Try anyway", go]]);
+          else if (/swiftshader|llvmpipe|basic render/i.test(card)) stop("The graphics card is not in use", "Your browser draws without it, so the game will be very slow. Turn on graphics acceleration in the browser's settings, under System, and start the browser again.", [["Play anyway", go], again]);
+          else go();
+        });
+      }
+
+      // What a page does differently from a program on a PC, put right around the game (page.ps1 puts it into the page, before Unity starts).
+// The game talks to it through RtsBrowser.jslib: crownlands.hold(on), crownlands.busy(on).
+window.crownlands = (() => {
+  const canvas = document.getElementById("game"), mine = new WeakSet();
+  const inGame = () => document.activeElement === canvas || document.activeElement === document.body;
+  const send = event => { mine.add(event); canvas.dispatchEvent(event); };
+
+  // ---- The cursor stays in the game (Settings > Controls), so that the edge of the window scrolls the camera. A page may not keep the
+  // cursor, but it may take it away altogether (Pointer Lock): then the page only hears how far the mouse moved, moves a cursor of its own
+  // and tells the game about that one. The browser gives the cursor back with Esc; the game gets that Esc as well.
+  const own = document.createElement("img");
+  own.style.cssText = "position:fixed;left:0;top:0;pointer-events:none;display:none;z-index:5;transform-origin:0 0";
+  document.body.appendChild(own);
+  const arrow = "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="20" height="26"><path d="M1 1v19l5-4 4 8 3-1-4-8h7z" fill="#fff" stroke="#000" stroke-width="1.4"/></svg>');
+  let wanted = false, held = false, refused = false, x = 0, y = 0, hotX = 0, hotY = 0, lastEsc = -1000, lastScreen = -10000, lastTry = -10000, outside = false;
+
+  const place = () => { own.style.transform = "translate(" + (x - hotX) + "px," + (y - hotY) + "px)"; };
+  // The game's cursor is a picture with a point it points with, inside the canvas' style (Unity: a .cur file).
+  let look = null;
+  const dress = () => {
+    const style = canvas.style.cursor;
+    if (style === look) return;
+    look = style;
+    const file = /url\(["']?data:image\/cur;base64,([^"')]+)/.exec(style);
+    if (file) {
+      const head = atob(file[1].slice(0, 32));
+      hotX = head.charCodeAt(10) | head.charCodeAt(11) << 8;
+      hotY = head.charCodeAt(12) | head.charCodeAt(13) << 8;
+      own.src = "data:image/x-icon;base64," + file[1];
+    } else {
+      hotX = hotY = 1;
+      own.src = arrow;
+    }
+    own.style.display = held && style !== "none" ? "block" : "none";
+    place();
+  };
+  new MutationObserver(dress).observe(canvas, { attributes: true, attributeFilter: ["style"] });
+
+  const take = () => {
+    if (!wanted || held || !document.hasFocus() || performance.now() - lastTry < 300) return;
+    lastTry = performance.now();
+    const answer = canvas.requestPointerLock();
+    // Refused right after an Esc (the browser waits a second) or for good (a frame that does not allow it).
+    if (answer && answer.catch) answer.catch(reason => { refused = reason && reason.name !== "InUseAttributeError"; });
+  };
+
+  // Unity gives the cursor back whenever the game asks for anything but a hidden one: not while it is held here.
+  const giveBack = document.exitPointerLock.bind(document);
+  document.exitPointerLock = () => { if (!held && !wanted) giveBack(); };
+
+  const hold = on => {
+    wanted = !!on;
+    if (!wanted && held) giveBack();
+  };
+
+  // Unity must not hear of it: it would think the game had asked for a hidden cursor.
+  document.addEventListener("pointerlockchange", e => {
+    e.stopImmediatePropagation();
+    const now = document.pointerLockElement === canvas;
+    if (now === held) return;
+    held = now;
+    look = null;
+    dress();
+    if (now) { refused = false; return; }
+    own.style.display = "none";
+    // Given back by Esc, and the browser kept that key for itself: the game gets it, too.
+    // Not when it was the change to or from the full screen that took it.
+    if (wanted && document.hasFocus() && !document.hidden) setTimeout(() => {
+      if (performance.now() - lastEsc < 400 || performance.now() - lastScreen < 1000) return;
+      for (const type of ["keydown", "keyup"]) send(new KeyboardEvent(type, { key: "Escape", code: "Escape", keyCode: 27, which: 27, bubbles: true, cancelable: true }));
+    }, 150);
+  }, true);
+  document.addEventListener("pointerlockerror", e => e.stopImmediatePropagation(), true);
+
+  const copy = (e, more) => ({ bubbles: true, cancelable: true, view: window, detail: e.detail, screenX: e.screenX, screenY: e.screenY, clientX: x, clientY: y, movementX: e.movementX,
+    movementY: e.movementY, button: e.button, buttons: e.buttons, ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, altKey: e.altKey, metaKey: e.metaKey, ...more });
+  const inside = (value, end) => Math.max(0, Math.min(end - 1, value));
+  for (const type of ["mousemove", "mousedown", "mouseup", "click", "dblclick", "contextmenu", "auxclick", "wheel"]) {
+    window.addEventListener(type, e => {
+      if (mine.has(e)) return;
+      if (!held) {
+        x = e.clientX; y = e.clientY; outside = false;
+        if (type === "mousedown") { place(); take(); }
+        return;
+      }
+      e.stopImmediatePropagation();
+      if (type !== "mousemove" && e.cancelable) e.preventDefault();
+      if (type === "mousemove") {
+        x = inside(x + e.movementX, innerWidth); y = inside(y + e.movementY, innerHeight);
+        place();
+      }
+      send(type === "wheel" ? new WheelEvent(type, copy(e, { deltaX: e.deltaX, deltaY: e.deltaY, deltaZ: e.deltaZ, deltaMode: e.deltaMode })) : new MouseEvent(type, copy(e)));
+    }, { capture: true, passive: false });
+  }
+
+  // Before the first click, and where the browser refuses: a cursor that went out over an edge stays at that edge for the game.
+  document.documentElement.addEventListener("mouseleave", e => {
+    if (!wanted || held || !document.hasFocus()) return;
+    const w = innerWidth, h = innerHeight, near = [[e.clientX, 0], [w - 1 - e.clientX, 1], [e.clientY, 2], [h - 1 - e.clientY, 3]].sort((a, b) => a[0] - b[0])[0][1];
+    x = near === 0 ? 0 : near === 1 ? w - 1 : inside(e.clientX, w);
+    y = near === 2 ? 0 : near === 3 ? h - 1 : inside(e.clientY, h);
+    outside = true;
+    send(new MouseEvent("mousemove", copy(e, { button: 0 })));
+  });
+  // Another window is in front now: the camera stops.
+  window.addEventListener("blur", () => {
+    if (outside) { outside = false; x = innerWidth / 2; y = innerHeight / 2; send(new MouseEvent("mousemove", { bubbles: true, clientX: x, clientY: y })); }
+  });
+
+  // ---- Keys: the game's own, not the browser's (F1 help, F5 reload, Ctrl+1 another tab, Alt the menu). Copying and the browser's tools stay.
+  window.addEventListener("keydown", e => {
+    if (e.key === "Escape" && !mine.has(e)) lastEsc = performance.now();
+    if (!inGame() || mine.has(e)) return;
+    const ctrl = e.ctrlKey || e.metaKey, tools = e.code === "F12" || ctrl && e.shiftKey && /^Key[CIJ]$/.test(e.code), clip = ctrl && /^Key[CVX]$/.test(e.code);
+    if (!tools && !clip) e.preventDefault();
+    take();
+  }, true);
+  // Alt alone would open the browser's menu when it is let go.
+  window.addEventListener("keyup", e => { if (inGame() && !mine.has(e)) e.preventDefault(); }, true);
+  // In full screen the browser also gives up Esc and the keys that close or open tabs. (Esc held down still leaves full screen.)
+  document.addEventListener("fullscreenchange", () => {
+    lastScreen = performance.now();
+    if (!navigator.keyboard || !navigator.keyboard.lock) return;
+    if (document.fullscreenElement) navigator.keyboard.lock(["Escape", "F11", "KeyW", "KeyT", "KeyN"]).catch(() => { });
+    else navigator.keyboard.unlock();
+  });
+
+  // ---- Closing or reloading the page while a match runs: the browser asks first, and a mission is saved.
+  let match = false;
+  // The running game, for this script alone.
+  let game = null;
+  const save = () => { try { if (match && game) game.SendMessage("RtsBrowser", "OnPageLeaving"); } catch (e) { } };
+  window.addEventListener("beforeunload", e => { if (match) { save(); e.preventDefault(); e.returnValue = "x"; } });
+
+  // ---- The tab in the background: a browser stops drawing it, and with it the whole game. An online match has to go on, so a second
+  // thread keeps the time there.
+  let nextFrame = 1;
+  const waiting = new Map(), natural = window.requestAnimationFrame.bind(window), cancel = window.cancelAnimationFrame.bind(window);
+  const clock = new Worker(URL.createObjectURL(new Blob(["let t;onmessage=e=>{clearInterval(t);if(e.data)t=setInterval(()=>postMessage(0),e.data)}"], { type: "text/javascript" })));
+  const run = time => { const all = [...waiting.values()]; waiting.clear(); for (const one of all) { cancel(one.id); one.call(time); } };
+  clock.onmessage = () => { if (document.hidden) run(performance.now()); };
+  window.requestAnimationFrame = call => {
+    const key = nextFrame++, one = { call, id: 0 };
+    waiting.set(key, one);
+    one.id = natural(time => { if (waiting.delete(key)) call(time); });
+    return key;
+  };
+  window.cancelAnimationFrame = key => { const one = waiting.get(key); if (one) { cancel(one.id); waiting.delete(key); } };
+  document.addEventListener("visibilitychange", () => { clock.postMessage(document.hidden ? 50 : 0); });
+
+  // ---- Files: Unity keeps the game's files (saves, settings, friends) in the browser, in a folder named after the address of the page.
+  // Every new version on a site has a new address, so the game is told one that never changes, not even with the name of the game (the folder is its MD5, without the last /). What an older folder has moves in once.
+  Object.defineProperty(document, "URL", { get: () => "https://rts.bouza-studios.example/", configurable: true });
+  const Home = "/idbfs/72c5f83da8d5611bd4b7d640db57f26d", Store = "FILE_DATA";
+  const ask = request => new Promise((good, bad) => { request.onsuccess = () => good(request.result); request.onerror = () => bad(request.error); });
+  const moveIn = async () => {
+    if (!indexedDB.databases || !(await indexedDB.databases()).some(d => d.name === "/idbfs")) return "nothing there yet";
+    const db = await ask(indexedDB.open("/idbfs"));
+    try {
+      if (!db.objectStoreNames.contains(Store)) return "nothing there yet";
+      const read = db.transaction(Store).objectStore(Store), keys = await ask(read.getAllKeys());
+      if (keys.some(k => k.startsWith(Home + "/"))) return "at home";
+      // Other games on the same site keep theirs here, too: only a folder with this game's own settings counts.
+      let from = null, newest = 0;
+      for (const key of keys.filter(k => /^\/idbfs\/[^/]+\/PlayerPrefs$/.test(k))) {
+        const file = await ask(db.transaction(Store).objectStore(Store).get(key));
+        if (file && file.contents && new TextDecoder("latin1").decode(file.contents).match(/Crownlands\.|rts\.nickname/) && +file.timestamp > newest) { newest = +file.timestamp; from = key.slice(0, key.lastIndexOf("/")); }
+      }
+      if (!from) return "nothing of ours";
+      const all = [];
+      for (const key of keys.filter(k => k === from || k.startsWith(from + "/"))) all.push([key, await ask(db.transaction(Store).objectStore(Store).get(key))]);
+      const write = db.transaction(Store, "readwrite");
+      for (const [key, file] of all) write.objectStore(Store).put(file, Home + key.slice(from.length));
+      await new Promise((good, bad) => { write.oncomplete = good; write.onerror = () => bad(write.error); });
+      return all.length + " files from " + from;
+    } finally { db.close(); }
+  };
+  // Without storage (a private window) the game still starts.
+  const ready = Promise.race([moveIn().catch(reason => "not possible: " + reason), new Promise(done => setTimeout(() => done("took too long"), 5000))]).then(said => { console.log("files: " + said); return said; });
+  // Not to be thrown away when the disk gets full.
+  window.addEventListener("mousedown", () => { if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => { }); }, { once: true, capture: true });
+  // ---- The big files: itch.io takes no file over 200 MB, and not every site packs them by itself. page.ps1 cuts them into packed pieces
+  // (window.pieces: name -> size, mark, files). Whoever asks for the whole file, Unity's loader, gets it put together, without a copy of it in memory.
+  const load = window.fetch.bind(window);
+  window.fetch = async (what, how) => {
+    const url = new URL(typeof what === "string" ? what : what.url, location.href), whole = (window.pieces || {})[url.pathname.split("/").pop()];
+    if (!whole) return load(what, how);
+    // The loader kept the file from the last visit and asks whether it is still the same.
+    if (new Headers(how && how.headers).get("If-None-Match") === whole.mark) return new Response(null, { status: 304 });
+    // A piece that breaks off is fetched again, and what was given out of it already is left out.
+    let at = 0, given = 0, skip = 0, tries = 0, reader = null;
+    const open = async () => {
+      const answer = await load(new URL(whole.files[at], url));
+      if (!answer.ok) throw new Error("download failed: " + whole.files[at] + ", " + answer.status);
+      reader = answer.body.pipeThrough(new DecompressionStream("gzip")).getReader();
+      skip = given;
+    };
+    const body = new ReadableStream({
+      async pull(out) {
+        for (;;) {
+          try {
+            if (!reader) await open();
+            const { done, value } = await reader.read();
+            if (done) {
+              reader = null; given = 0;
+              if (++at === whole.files.length) return out.close();
+              continue;
+            }
+            if (skip >= value.length) { skip -= value.length; continue; }
+            const fresh = value.subarray(skip);
+            skip = 0; tries = 0; given += fresh.length;
+            return out.enqueue(fresh);
+          } catch (reason) {
+            reader = null;
+            if (++tries > 4) { stop("The game could not be loaded", "The connection broke off. Check your internet connection, then load the page again.", [again]); throw reason; }
+            await new Promise(done => setTimeout(done, 500 * 2 ** tries));
+          }
+        }
+      },
+      cancel: reason => reader && reader.cancel(reason),
+    });
+    return new Response(body, { headers: { "Content-Type": whole.type, "Content-Length": whole.size, ETag: whole.mark } });
+  };
+  // ---- The first start: a graphics card needs every shader translated, which took 20 seconds before the first match. It is done here
+  // while the game itself is still being downloaded: the browser remembers the result, and the game finds it there. The list is
+  // recorded from the game (WebTest/record.ps1). Without it, or in a browser that forgets, the game does it itself, as before.
+  const translate = async () => {
+    const answer = await fetch("Build/shaders.part").catch(() => null);
+    if (!answer || !answer.ok || !window.DecompressionStream) return "no list";
+    const { texts, programs } = JSON.parse(await new Response(answer.body.pipeThrough(new DecompressionStream("gzip"))).text());
+    const gl = document.createElement("canvas").getContext("webgl2", { powerPreference: "high-performance", antialias: false });
+    if (!gl) return "no graphics";
+    // The same extensions as the game takes: they are part of what is remembered.
+    for (const name of gl.getSupportedExtensions()) if (!/lose_context|debug/.test(name)) gl.getExtension(name);
+    const parallel = gl.getExtension("KHR_parallel_shader_compile"), from = performance.now(), shaders = new Map(), working = [];
+    if (!parallel) return "not at the same time";
+    const shader = (type, text) => {
+      const key = type + " " + text;
+      if (!shaders.has(key)) { const s = gl.createShader(type); gl.shaderSource(s, texts[text]); gl.compileShader(s); shaders.set(key, s); }
+      return shaders.get(key);
+    };
+    const pause = () => new Promise(done => setTimeout(done, 15));
+    for (const [vertex, fragment, places] of programs) {
+      const p = gl.createProgram();
+      gl.attachShader(p, shader(gl.VERTEX_SHADER, vertex));
+      gl.attachShader(p, shader(gl.FRAGMENT_SHADER, fragment));
+      for (const [at, name] of places) gl.bindAttribLocation(p, at, name);
+      gl.linkProgram(p);
+      working.push(p);
+      while (working.length >= 12) { for (let i = working.length - 1; i >= 0; i--) if (gl.getProgramParameter(working[i], parallel.COMPLETION_STATUS_KHR)) gl.deleteProgram(working.splice(i, 1)[0]); if (working.length >= 12) await pause(); }
+    }
+    while (working.length) { for (let i = working.length - 1; i >= 0; i--) if (gl.getProgramParameter(working[i], parallel.COMPLETION_STATUS_KHR)) gl.deleteProgram(working.splice(i, 1)[0]); await pause(); }
+    const lose = gl.getExtension("WEBGL_lose_context");
+    if (lose) lose.loseContext();
+    return programs.length + " in " + ((performance.now() - from) / 1000).toFixed(1) + " s";
+  };
+  const translated = translate().catch(reason => "not possible: " + reason).then(said => { console.log("shaders ahead: " + said); return said; });
+
+  return {
+    ready,
+    translated,
+    hold,
+    busy: on => { match = !!on; },
+    started: instance => { game = instance; },
+    
+  };
+})();
+
+
+      window.pieces = {"WebRelease.data":{"size":355617027,"mark":"\"a3ebaf3c9b9155b7961f38030fc8aff0\"","type":"application/octet-stream","files":["WebRelease.data.1.part","WebRelease.data.2.part","WebRelease.data.3.part","WebRelease.data.4.part"]},"WebRelease.wasm":{"size":57712855,"mark":"\"b5241200e8059068dd54057b877a38a7\"","type":"application/wasm","files":["WebRelease.wasm.1.part"]}};
+      var buildUrl = "Build";
+      var loaderUrl = buildUrl + "/WebRelease.loader.js";
+      var config = {
+        arguments: [],
+        dataUrl: buildUrl + "/WebRelease.data",
+        frameworkUrl: buildUrl + "/WebRelease.framework.js",
+        codeUrl: buildUrl + "/WebRelease.wasm",
+        streamingAssetsUrl: "StreamingAssets",
+        companyName: "Bouza Studios",
+        productName: "Unquiet Lands",
+        productVersion: "0.5.0",
+        showBanner: say,
+      };
+      // The browser keeps the game's files (Campaign progress, saves) for the next visit.
+      config.autoSyncPersistentDataPath = true;
+      // Something broke for good: Unity's loader would open the browser's own window with a text for programmers. The details stay in the console.
+      config.errorHandler = message => {
+        console.error(message);
+        if (/memory|OOM/i.test(message)) full();
+        else if (box.style.display !== "flex") stop("The game stopped", "Something went wrong. A mission goes on from the last save.", [again]);
+        return true;
+      };
+
+      // The right mouse button gives orders, the wheel zooms: neither is for the browser here. Keys go to the game from the first click.
+      canvas.addEventListener("contextmenu", e => e.preventDefault());
+      canvas.addEventListener("wheel", e => e.preventDefault(), { passive: false });
+      canvas.addEventListener("mousedown", e => { if (e.button === 1) e.preventDefault(); canvas.focus(); });
+
+      const script = document.createElement("script");
+      script.src = loaderUrl;
+      script.onerror = () => say("The game could not be loaded. Please reload the page.", "error");
+      script.onload = () => {
+        look().then(() => crownlands.ready).then(() => createUnityInstance(canvas, config, share => {
+          bar.style.width = Math.round(share * 100) + "%";
+          part.textContent = share < 0.9 ? "Loading " + Math.round(share / 0.9 * 100) + " %" : "Starting";
+        })).then(unityInstance => {
+          canvas.addEventListener("webglcontextlost", () => stop("The picture was lost", "The browser took the graphics card away from the game. A mission goes on from the last save.", [again]));
+          crownlands.started(unityInstance);
+          
+          loading.remove();
+          canvas.focus();
+        }).catch(message => /memory|OOM/i.test(message) ? full() : box.style.display === "flex" || stop("The game could not start", String(message && message.message || message).split("\n")[0], [again]));
+      };
+      document.body.appendChild(script);
+    </script>
+  </body>
 </html>
