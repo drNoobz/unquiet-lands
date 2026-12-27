@@ -250,6 +250,22 @@ window.crownlands = (() => {
   window.addEventListener("mousedown", () => { if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => { }); }, { once: true, capture: true });
   // ---- The big files: itch.io takes no file over 200 MB, and not every site packs them by itself. page.ps1 cuts them into packed pieces
   // (window.pieces: name -> size, mark, files). Whoever asks for the whole file, Unity's loader, gets it put together, without a copy of it in memory.
+  // Some servers (itch.io) notice that a piece is packed and have the browser unpack it on the way; others hand it over as it is.
+  // So its first two bytes decide.
+  const unpacked = async stream => {
+    const source = stream.getReader(); let head = new Uint8Array(0);
+    while (head.length < 2) {
+      const { done, value } = await source.read();
+      if (done) break;
+      const both = new Uint8Array(head.length + value.length); both.set(head); both.set(value, head.length); head = both;
+    }
+    const all = new ReadableStream({
+      start(out) { if (head.length) out.enqueue(head); },
+      async pull(out) { const { done, value } = await source.read(); if (done) out.close(); else out.enqueue(value); },
+      cancel: reason => source.cancel(reason),
+    });
+    return head[0] === 0x1f && head[1] === 0x8b ? all.pipeThrough(new DecompressionStream("gzip")) : all;
+  };
   const load = window.fetch.bind(window);
   window.fetch = async (what, how) => {
     const url = new URL(typeof what === "string" ? what : what.url, location.href), whole = (window.pieces || {})[url.pathname.split("/").pop()];
@@ -261,7 +277,7 @@ window.crownlands = (() => {
     const open = async () => {
       const answer = await load(new URL(whole.files[at], url));
       if (!answer.ok) throw new Error("download failed: " + whole.files[at] + ", " + answer.status);
-      reader = answer.body.pipeThrough(new DecompressionStream("gzip")).getReader();
+      reader = (await unpacked(answer.body)).getReader();
       skip = given;
     };
     const body = new ReadableStream({
@@ -296,7 +312,7 @@ window.crownlands = (() => {
   const translate = async () => {
     const answer = await fetch("Build/shaders.part").catch(() => null);
     if (!answer || !answer.ok || !window.DecompressionStream) return "no list";
-    const { texts, programs } = JSON.parse(await new Response(answer.body.pipeThrough(new DecompressionStream("gzip"))).text());
+    const { texts, programs } = JSON.parse(await new Response(await unpacked(answer.body)).text());
     const gl = document.createElement("canvas").getContext("webgl2", { powerPreference: "high-performance", antialias: false });
     if (!gl) return "no graphics";
     // The same extensions as the game takes: they are part of what is remembered.
